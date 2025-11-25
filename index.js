@@ -1,118 +1,575 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const bcrypt = require('bcrypt');
 const oracledb = require('oracledb');
 const path = require('path');
 
 const app = express();
 const port = process.env.PORT || 3001;
 
-// --- Configuración de la wallet oracle ---
+// Middlewares
+app.use(cors());
+app.use(express.json());
+
+// Configuración de Oracle Client
+const walletPath = process.env.WALLET_LOCATION || path.join(__dirname, 'config', 'wallet_foodexpress');
+console.log('🔧 Configurando wallet en:', walletPath);
+
 try {
-  const walletPath = path.resolve(__dirname, 'config', 'wallet_foodexpress');
-  
-  console.log('DEBUG: Intentando usar la wallet en ruta:', walletPath);
-  
-  // Verifica que la carpeta existe
   const fs = require('fs');
   if (!fs.existsSync(walletPath)) {
     throw new Error(`La carpeta de wallet no existe: ${walletPath}`);
   }
   
-  // Lista los archivos en la wallet para debug
   console.log('Archivos en wallet:', fs.readdirSync(walletPath));
   
-  oracledb.initOracleClient({ 
+  oracledb.initOracleClient({
     configDir: walletPath,
-    // Opcionalmente puedes especificar la librería:
-    // libDir: 'C:\\instantclient_19_8' // si tienes instant client instalado
   });
   
-  console.log('Cliente Oracle inicializado correctamente');
+  console.log('✅ Cliente Oracle inicializado correctamente');
 } catch (err) {
-  console.error("Error inicializando el cliente de Oracle:", err.message);
+  console.error('❌ Error inicializando el cliente de Oracle:', err.message);
   process.exit(1);
 }
 
-// Middlewares
-app.use(cors());
-app.use(express.json());
-
-// --- Configuración de la conexión a la BD ---
+// Configuración de conexión a la BD
 const dbConfig = {
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    connectString: process.env.DB_CONNECT_STRING,
-    walletLocation: process.env.WALLET_LOCATION,
-    walletPassword: ''
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  connectString: process.env.DB_CONNECT_STRING,
 };
 
-console.log('Configuración DB:', {
-    user: dbConfig.user,
-    connectString: dbConfig.connectString,
-    password: '****'
+console.log('📊 Configuración DB:', {
+  user: dbConfig.user,
+  connectString: dbConfig.connectString,
+  password: '****'
 });
 
-// Consultas SQL
-async function runQuery(query, params = []) {
-    let connection;
-    try {
-        console.log('Intentando conectar a la BD...');
-        connection = await oracledb.getConnection(dbConfig);
-        console.log('Conexión exitosa!');
-        
-        const result = await connection.execute(query, params, { 
-            outFormat: oracledb.OUT_FORMAT_OBJECT 
-        });
-        return result.rows;
-    } catch (err) {
-        console.error("Error en la consulta a la BD:", err);
-        throw err;
-    } finally {
-        if (connection) {
-            try {
-                await connection.close();
-            } catch (err) {
-                console.error("Error al cerrar la conexión:", err);
-            }
-        }
+// Función auxiliar para ejecutar consultas
+async function runQuery(sql, params = [], options = {}) {
+  let connection;
+  try {
+    connection = await oracledb.getConnection(dbConfig);
+    const result = await connection.execute(sql, params, {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+      ...options
+    });
+    return result.rows;
+  } catch (err) {
+    console.error('❌ Error en la consulta:', err.message);
+    throw err;
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
     }
+  }
 }
 
-// --- Rutas de la API ---
+// ============================================
+// RUTAS DE LA API
+// ============================================
 
-// Test endpoint
-app.get('/api/test', (req, res) => {
-    res.json({ message: 'Backend funcionando correctamente' });
-});
+// ============================================
+// RUTAS DE RESTAURANTES
+// ============================================
 
-// Endpoint para obtener todos los productos
-app.get('/api/productos', async (req, res) => {
-    try {
-        const productos = await runQuery('SELECT * FROM ADMIN.productos');
-        res.json(productos);
-    } catch (err) {
-        res.status(500).json({ 
-            error: 'Error al consultar los productos',
-            details: err.message 
-        });
-    }
-});
-
-// Endpoint para obtener todos los restaurantes
+// Obtener todos los restaurantes
 app.get('/api/restaurantes', async (req, res) => {
-    try {
-        const restaurantes = await runQuery('SELECT * FROM ADMIN.restaurantes');
-        res.json(restaurantes);
-    } catch (err) {
-        res.status(500).json({ 
-            error: 'Error al consultar los restaurantes',
-            details: err.message 
-        });
-    }
+  try {
+    console.log('📥 Obteniendo todos los restaurantes...');
+    const restaurantes = await runQuery('SELECT * FROM RESTAURANTE ORDER BY ID');
+    console.log(`✅ ${restaurantes.length} restaurantes encontrados`);
+    res.json(restaurantes);
+  } catch (err) {
+    console.error('❌ Error al obtener restaurantes:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener restaurantes',
+      message: err.message 
+    });
+  }
 });
 
-// Iniciar el servidor
+// Obtener un restaurante por ID
+app.get('/api/restaurantes/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    console.log(`📥 Obteniendo restaurante ID: ${id}`);
+    
+    const restaurantes = await runQuery(
+      'SELECT * FROM RESTAURANTE WHERE ID = :id',
+      { id }
+    );
+    
+    if (restaurantes.length === 0) {
+      return res.status(404).json({ error: 'Restaurante no encontrado' });
+    }
+    
+    console.log(`✅ Restaurante encontrado:`, restaurantes[0].NOMBRE);
+    res.json(restaurantes[0]);
+  } catch (err) {
+    console.error('❌ Error al obtener restaurante:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener restaurante',
+      message: err.message 
+    });
+  }
+});
+
+// Crear un nuevo restaurante
+app.post('/api/restaurantes', async (req, res) => {
+  let connection;
+  try {
+    const { nombre, direccion, imagen_url } = req.body;
+    if (!nombre || !direccion) {
+      return res.status(400).json({ error: 'Nombre y dirección son requeridos' });
+    }
+
+    connection = await oracledb.getConnection(dbConfig);
+
+    // Insertar usando la sequence y devolver el ID
+    const result = await connection.execute(
+      `INSERT INTO RESTAURANTE (ID, NOMBRE, DIRECCION, IMAGEN_URL)
+       VALUES (restaurante_seq.NEXTVAL, :nombre, :direccion, :imagen_url)
+       RETURNING ID INTO :id`,
+      {
+        nombre,
+        direccion,
+        imagen_url: imagen_url || null,
+        id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+      },
+      { autoCommit: true }
+    );
+
+    const newId = result.outBinds.id[0];
+    console.log(`✅ Restaurante creado con ID: ${newId}`);
+
+    // Recuperar el restaurante creado
+    const restaurantes = await runQuery('SELECT * FROM RESTAURANTE WHERE ID = :id', { id: newId });
+    res.status(201).json(restaurantes[0]);
+  } catch (err) {
+    console.error('❌ Error al crear restaurante:', err);
+    res.status(500).json({ error: 'Error al crear restaurante', message: err.message });
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
+    }
+  }
+});
+
+// Crear un nuevo usuario (usuario o restaurante propietario)
+app.post('/api/usuarios', async (req, res) => {
+  let connection;
+  try {
+    const { nombre, correo, password, account_type = 'usuario', restaurante_id = null } = req.body;
+    if (!nombre || !correo || !password) {
+      return res.status(400).json({ error: 'Nombre, correo y contraseña son requeridos' });
+    }
+
+    // hashear contraseña
+    const hashed = await bcrypt.hash(password, 10);
+
+    connection = await oracledb.getConnection(dbConfig);
+
+    const result = await connection.execute(
+      `INSERT INTO USUARIOS (ID, NOMBRE, CORREO, PASSWORD, ACCOUNT_TYPE, RESTAURANTE_ID)
+       VALUES (usuarios_seq.NEXTVAL, :nombre, :correo, :password, :account_type, :restaurante_id)
+       RETURNING ID INTO :id`,
+      {
+        nombre,
+        correo,
+        password: hashed,
+        account_type,
+        restaurante_id,
+        id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+      },
+      { autoCommit: true }
+    );
+
+    const newId = result.outBinds.id[0];
+    const usuarios = await runQuery('SELECT ID, NOMBRE, CORREO, ACCOUNT_TYPE, RESTAURANTE_ID FROM USUARIOS WHERE ID = :id', { id: newId });
+    res.status(201).json(usuarios[0]);
+  } catch (err) {
+    console.error('❌ Error al crear usuario:', err);
+    // posible violación de constraint (correo duplicado)
+    res.status(500).json({ error: 'Error al crear usuario', message: err.message });
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
+    }
+  }
+});
+
+// Login (email + password)
+app.post('/api/login', async (req, res) => {
+  try {
+    const { correo, password } = req.body;
+    if (!correo || !password) return res.status(400).json({ error: 'Correo y contraseña son requeridos' });
+
+    const usuarios = await runQuery('SELECT * FROM USUARIOS WHERE CORREO = :correo', { correo });
+    if (usuarios.length === 0) {
+      return res.status(401).json({ error: 'Credenciales inválidas' });
+    }
+
+    const user = usuarios[0];
+    const match = await bcrypt.compare(password, user.PASSWORD);
+    if (!match) return res.status(401).json({ error: 'Credenciales inválidas' });
+
+    // devolver usuario sin contraseña
+    const safeUser = {
+      ID: user.ID,
+      NOMBRE: user.NOMBRE,
+      CORREO: user.CORREO,
+      ACCOUNT_TYPE: user.ACCOUNT_TYPE,
+      RESTAURANTE_ID: user.RESTAURANTE_ID
+    };
+    res.json(safeUser);
+  } catch (err) {
+    console.error('❌ Error en login:', err);
+    res.status(500).json({ error: 'Error en login', message: err.message });
+  }
+});
+
+// Ruta raíz
+app.get('/', (req, res) => {
+  res.json({
+    message: 'FoodExpress API',
+    version: '1.0.0',
+    endpoints: {
+      productos: {
+        listar: 'GET /api/productos',
+        obtener: 'GET /api/productos/:id',
+        crear: 'POST /api/productos',
+        actualizar: 'PUT /api/productos/:id',
+        eliminar: 'DELETE /api/productos/:id'
+      },
+      categorias: 'GET /api/categorias'
+    }
+  });
+});
+
+// Obtener todos los productos
+app.get('/api/productos', async (req, res) => {
+  try {
+    console.log('📥 Obteniendo todos los productos...');
+    // permitir filtrar por restaurante_id vía query string
+    const { restaurante_id } = req.query;
+    let sql = `
+      SELECT p.*, r.NOMBRE AS RESTAURANT_NOMBRE 
+      FROM PRODUCTOS p 
+      JOIN RESTAURANTE r ON p.RESTAURANTE_ID = r.ID 
+    `;
+    const params = {};
+    if (restaurante_id) {
+      sql += ` WHERE p.RESTAURANTE_ID = :restaurante_id `;
+      params.restaurante_id = restaurante_id;
+    }
+    sql += ` ORDER BY p.ID`;
+
+    const productos = await runQuery(sql, params);
+    console.log(`✅ ${productos.length} productos encontrados`);
+    res.json(productos);
+  } catch (err) {
+    console.error('❌ Error al obtener productos:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener productos',
+      message: err.message 
+    });
+  }
+});
+
+
+// Obtener productos de un restaurante específico
+app.get('/api/restaurantes/:id/productos', async (req, res) => {
+  try {
+    const { id } = req.params;
+    console.log(`📥 Obteniendo productos del restaurante ID: ${id}`);
+    const productos = await runQuery(
+      `SELECT p.*, r.NOMBRE AS RESTAURANT_NOMBRE
+       FROM PRODUCTOS p
+       JOIN RESTAURANTE r ON p.RESTAURANTE_ID = r.ID
+       WHERE p.RESTAURANTE_ID = :id
+       ORDER BY p.ID`,
+      { id }
+    );
+    console.log(`✅ ${productos.length} productos encontrados para restaurante ${id}`);
+    res.json(productos);
+  } catch (err) {
+    console.error('❌ Error al obtener productos del restaurante:', err);
+    res.status(500).json({ error: 'Error al obtener productos', message: err.message });
+  }
+});
+
+// Obtener un producto por ID
+app.get('/api/productos/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    console.log(`📥 Obteniendo producto ID: ${id}`);
+    
+    const productos = await runQuery(
+      `SELECT p.*, r.NOMBRE AS RESTAURANT_NOMBRE 
+       FROM PRODUCTOS p 
+       JOIN RESTAURANTE r ON p.RESTAURANTE_ID = r.ID 
+       WHERE p.ID = :id
+      `,
+      { id }
+    );
+    
+    if (productos.length === 0) {
+      return res.status(404).json({ error: 'Producto no encontrado' });
+    }
+    
+    console.log(`✅ Producto encontrado:`, productos[0].NOMBRE);
+    res.json(productos[0]);
+  } catch (err) {
+    console.error('❌ Error al obtener producto:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener producto',
+      message: err.message 
+    });
+  }
+});
+
+// Obtener productos por categoría
+app.get('/api/productos/categoria/:categoria', async (req, res) => {
+  try {
+    const { categoria } = req.params;
+    console.log(`📥 Obteniendo productos de categoría: ${categoria}`);
+    
+    const productos = await runQuery(
+      `SELECT p.*, r.NOMBRE AS RESTAURANT_NOMBRE 
+       FROM PRODUCTOS p 
+       JOIN RESTAURANTE r ON p.RESTAURANTE_ID = r.ID 
+       WHERE UPPER(p.CATEGORIA) = UPPER(:categoria) 
+       ORDER BY p.ID
+      `,
+      { categoria }
+    );
+    
+    console.log(`✅ ${productos.length} productos encontrados en categoría ${categoria}`);
+    res.json(productos);
+  } catch (err) {
+    console.error('❌ Error al obtener productos por categoría:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener productos',
+      message: err.message 
+    });
+  }
+});
+
+// Obtener todas las categorías únicas
+app.get('/api/categorias', async (req, res) => {
+  try {
+    console.log('📥 Obteniendo categorías...');
+    const categorias = await runQuery(
+      'SELECT DISTINCT CATEGORIA FROM PRODUCTOS WHERE CATEGORIA IS NOT NULL ORDER BY CATEGORIA'
+    );
+    console.log(`✅ ${categorias.length} categorías encontradas`);
+    res.json(categorias.map(c => c.CATEGORIA));
+  } catch (err) {
+    console.error('❌ Error al obtener categorías:', err);
+    res.status(500).json({ 
+      error: 'Error al obtener categorías',
+      message: err.message 
+    });
+  }
+});
+
+// Crear un nuevo producto
+app.post('/api/productos', async (req, res) => {
+  let connection;
+  try {
+    const { nombre, categoria, precio, imagen_url, restaurante_id } = req.body;
+    
+    // Validaciones
+    if (!nombre || !precio) {
+      return res.status(400).json({ 
+        error: 'Nombre y precio son requeridos' 
+      });
+    }
+    
+    console.log('📝 Creando nuevo producto:', nombre);
+    
+    connection = await oracledb.getConnection(dbConfig);
+    
+    // Obtener el siguiente ID
+    const idResult = await connection.execute(
+      'SELECT NVL(MAX(ID), 0) + 1 AS NEXT_ID FROM PRODUCTOS'
+    );
+    const nextId = idResult.rows[0][0];
+    
+    // Insertar el producto, incluyendo restaurante_id si se provee
+    await connection.execute(
+      `INSERT INTO PRODUCTOS (ID, NOMBRE, CATEGORIA, PRECIO, IMAGEN_URL, RESTAURANTE_ID) 
+       VALUES (:id, :nombre, :categoria, :precio, :imagen_url, :restaurante_id)`,
+      {
+        id: nextId,
+        nombre,
+        categoria: categoria || null,
+        precio,
+        imagen_url: imagen_url || null,
+        restaurante_id: restaurante_id || null
+      },
+      { autoCommit: true }
+    );
+    
+    console.log(`✅ Producto creado con ID: ${nextId}`);
+    res.status(201).json({ 
+      message: 'Producto creado exitosamente',
+      id: nextId 
+    });
+  } catch (err) {
+    console.error('❌ Error al crear producto:', err);
+    res.status(500).json({ 
+      error: 'Error al crear producto',
+      message: err.message 
+    });
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
+    }
+  }
+});
+
+// Actualizar un producto
+app.put('/api/productos/:id', async (req, res) => {
+  let connection;
+  try {
+    const { id } = req.params;
+    const { nombre, categoria, precio, imagen_url, restaurante_id } = req.body;
+    
+    console.log(`📝 Actualizando producto ID: ${id}`);
+    
+    connection = await oracledb.getConnection(dbConfig);
+    
+    const result = await connection.execute(
+      `UPDATE PRODUCTOS 
+       SET NOMBRE = :nombre,
+           CATEGORIA = :categoria,
+           PRECIO = :precio,
+           IMAGEN_URL = :imagen_url,
+           RESTAURANTE_ID = :restaurante_id
+       WHERE ID = :id`,
+      {
+        id,
+        nombre,
+        categoria: categoria || null,
+        precio,
+        imagen_url: imagen_url || null,
+        restaurante_id: restaurante_id || null
+      },
+      { autoCommit: true }
+    );
+    
+    if (result.rowsAffected === 0) {
+      return res.status(404).json({ error: 'Producto no encontrado' });
+    }
+    
+    console.log(`✅ Producto ${id} actualizado`);
+    res.json({ message: 'Producto actualizado exitosamente' });
+  } catch (err) {
+    console.error('❌ Error al actualizar producto:', err);
+    res.status(500).json({ 
+      error: 'Error al actualizar producto',
+      message: err.message 
+    });
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
+    }
+  }
+});
+
+// Eliminar un producto
+app.delete('/api/productos/:id', async (req, res) => {
+  let connection;
+  try {
+    const { id } = req.params;
+    
+    console.log(`🗑️ Eliminando producto ID: ${id}`);
+    
+    connection = await oracledb.getConnection(dbConfig);
+    
+    const result = await connection.execute(
+      'DELETE FROM PRODUCTOS WHERE ID = :id',
+      { id },
+      { autoCommit: true }
+    );
+    
+    if (result.rowsAffected === 0) {
+      return res.status(404).json({ error: 'Producto no encontrado' });
+    }
+    
+    console.log(`✅ Producto ${id} eliminado`);
+    res.json({ message: 'Producto eliminado exitosamente' });
+  } catch (err) {
+    console.error('❌ Error al eliminar producto:', err);
+    res.status(500).json({ 
+      error: 'Error al eliminar producto',
+      message: err.message 
+    });
+  } finally {
+    if (connection) {
+      try {
+        await connection.close();
+      } catch (err) {
+        console.error('Error cerrando conexión:', err);
+      }
+    }
+  }
+});
+
+// Ruta 404
+app.use((req, res) => {
+  res.status(404).json({ 
+    error: 'Ruta no encontrada',
+    path: req.path 
+  });
+});
+
+// Manejo de errores global
+app.use((err, req, res, next) => {
+  console.error('❌ Error no manejado:', err);
+  res.status(500).json({ 
+    error: 'Error interno del servidor',
+    message: err.message 
+  });
+});
+
+// Iniciar servidor
 app.listen(port, () => {
-    console.log(`Servidor backend corriendo en http://localhost:${port}`);
+  console.log('');
+  console.log('═══════════════════════════════════════════════');
+  console.log('🚀 Servidor FoodExpress corriendo');
+  console.log(`📡 Puerto: ${port}`);
+  console.log(`🌐 URL: http://localhost:${port}`);
+  console.log('═══════════════════════════════════════════════');
+  console.log('');
+});
+
+// Manejo de cierre graceful
+process.on('SIGINT', async () => {
+  console.log('\n🛑 Cerrando servidor...');
+  process.exit(0);
 });
