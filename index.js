@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const oracledb = require('oracledb');
 const path = require('path');
@@ -8,8 +9,23 @@ const path = require('path');
 const app = express();
 const port = process.env.PORT || 3001;
 
-// Middlewares
-app.use(cors());
+//middlewares
+const frontendOrigin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
+const allowedOrigins = frontendOrigin.split(',').map(origin => origin.trim());
+
+console.log('🔗 Orígenes CORS permitidos:', allowedOrigins);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow requests with no origin (like mobile apps or curl) or from whitelisted origins.
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+    return callback(new Error('CORS origin not allowed'));
+    }
+  },
+  credentials: true
+}));
 app.use(express.json());
 
 // Configuración de Oracle Client
@@ -228,7 +244,11 @@ app.post('/api/login', async (req, res) => {
     const match = await bcrypt.compare(password, user.PASSWORD);
     if (!match) return res.status(401).json({ error: 'Credenciales inválidas' });
 
-    // devolver usuario sin contraseña
+    // Crear JWT para enviarlo al cliente
+    const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
+    const token = jwt.sign({ id: user.ID }, JWT_SECRET, { expiresIn: '7d' });
+
+    // Devolver usuario (sin contraseña) y el token
     const safeUser = {
       ID: user.ID,
       NOMBRE: user.NOMBRE,
@@ -236,11 +256,45 @@ app.post('/api/login', async (req, res) => {
       ACCOUNT_TYPE: user.ACCOUNT_TYPE,
       RESTAURANTE_ID: user.RESTAURANTE_ID
     };
-    res.json(safeUser);
+    res.json({ usuario: safeUser, token });
   } catch (err) {
     console.error('❌ Error en login:', err);
     res.status(500).json({ error: 'Error en login', message: err.message });
   }
+});
+
+// Middleware para verificar el token en las rutas protegidas
+const verificarToken = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'No autorizado: No hay token' });
+  }
+  const token = authHeader.split(' ')[1];
+  try {
+    const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
+    const payload = jwt.verify(token, JWT_SECRET);
+    req.userId = payload.id;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: 'No autorizado: Token inválido' });
+  }
+};
+
+// Obtener el usuario actual a partir del token
+app.get('/api/me', verificarToken, async (req, res) => {
+  try {
+    const usuarios = await runQuery('SELECT ID, NOMBRE, CORREO, ACCOUNT_TYPE, RESTAURANTE_ID FROM USUARIOS WHERE ID = :id', { id: req.userId });
+    if (!usuarios || usuarios.length === 0) return res.status(401).json({ error: 'Usuario no encontrado' });
+    res.json(usuarios[0]);
+  } catch (err) {
+    console.error('❌ Error en /api/me:', err);
+    res.status(500).json({ error: 'Error interno', message: err.message });
+  }
+});
+
+// Logout - clear cookie
+app.post('/api/logout', (req, res) => {
+  res.json({ success: true });
 });
 
 // Ruta raíz
